@@ -1,0 +1,113 @@
+global:
+  resolve_timeout: 5m
+  smtp_smarthost: "${ALERTMANAGER_SMTP_HOST:-localhost:587}"
+  smtp_from: "${ALERTMANAGER_SMTP_FROM:-alerts@aframp.io}"
+  smtp_auth_username: "${ALERTMANAGER_SMTP_USER:-}"
+  smtp_auth_password: "${ALERTMANAGER_SMTP_PASSWORD:-}"
+
+templates:
+  - "/etc/alertmanager/templates/*.tmpl"
+
+# Root route — all alerts enter here.
+route:
+  # Group by alertname + severity to batch related alerts into one notification.
+  group_by: ["alertname", "severity", "service"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  receiver: "engineering-channel"
+
+  routes:
+    # Critical → on-call channel, short repeat to ensure fast response
+    - match:
+        severity: critical
+      receiver: "oncall-channel"
+      group_wait: 10s
+      group_interval: 2m
+      repeat_interval: 1h
+      continue: false
+
+    # Warning → engineering channel
+    - match:
+        severity: warning
+      receiver: "engineering-channel"
+      group_wait: 1m
+      group_interval: 10m
+      repeat_interval: 6h
+      continue: false
+
+# Inhibition rules prevent alert storms by suppressing lower-severity alerts
+# when a higher-severity alert for the same condition is already firing.
+inhibit_rules:
+  # Suppress warning when critical fires for the same alertname
+  - source_match:
+      severity: critical
+    target_match:
+      severity: warning
+    equal: ["alertname", "service"]
+
+  # Suppress elevated transaction warning when critical fires for same tx_type
+  - source_match:
+      alertname: "HighCngnTransactionFailureRate"
+    target_match:
+      alertname: "ElevatedCngnTransactionFailureRate"
+    equal: ["tx_type"]
+
+  # Suppress Stellar warning when Horizon unavailable critical fires
+  - source_match:
+      alertname: "StellarHorizonUnavailable"
+    target_match:
+      alertname: "StellarSustainedErrors"
+    equal: []
+
+  # Suppress elevated 5xx warning when critical fires for same route
+  - source_match:
+      alertname: "HighHttp5xxErrorRate"
+    target_match:
+      alertname: "ElevatedHttp5xxErrorRate"
+    equal: ["route"]
+
+  # Suppress pending backlog warning when critical stale fires
+  - source_match:
+      alertname: "StalePendingTransactions"
+    target_match:
+      alertname: "PendingTransactionBacklog"
+    equal: []
+
+receivers:
+  # On-call channel — critical alerts
+  - name: "oncall-channel"
+    slack_configs:
+      - api_url: "${ALERTMANAGER_ONCALL_SLACK_WEBHOOK:-}"
+        channel: "${ALERTMANAGER_ONCALL_CHANNEL:-#oncall}"
+        send_resolved: true
+        title: |-
+          [{{ .Status | toUpper }}{{ if eq .Status "firing" }}:{{ .Alerts.Firing | len }}{{ end }}] {{ .CommonLabels.alertname }}
+        text: |-
+          {{ range .Alerts }}
+          *Alert:* {{ .Annotations.summary }}
+          *Severity:* {{ .Labels.severity }}
+          *Description:* {{ .Annotations.description }}
+          *Runbook:* {{ .Annotations.runbook }}
+          *Started:* {{ .StartsAt | since }}
+          {{ end }}
+        color: |-
+          {{ if eq .Status "firing" }}danger{{ else }}good{{ end }}
+
+  # Engineering channel — warning alerts
+  - name: "engineering-channel"
+    slack_configs:
+      - api_url: "${ALERTMANAGER_ENGINEERING_SLACK_WEBHOOK:-}"
+        channel: "${ALERTMANAGER_ENGINEERING_CHANNEL:-#engineering-alerts}"
+        send_resolved: true
+        title: |-
+          [{{ .Status | toUpper }}{{ if eq .Status "firing" }}:{{ .Alerts.Firing | len }}{{ end }}] {{ .CommonLabels.alertname }}
+        text: |-
+          {{ range .Alerts }}
+          *Alert:* {{ .Annotations.summary }}
+          *Severity:* {{ .Labels.severity }}
+          *Description:* {{ .Annotations.description }}
+          *Runbook:* {{ .Annotations.runbook }}
+          {{ end }}
+        color: |-
+          {{ if eq .Status "firing" }}warning{{ else }}good{{ end }}

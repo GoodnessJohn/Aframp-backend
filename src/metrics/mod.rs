@@ -718,6 +718,109 @@ pub mod ip_detection {
 }
 
 // ---------------------------------------------------------------------------
+// Alerting support metrics  (Issue #113)
+//
+// These four metrics expose state that cannot be derived from rate() alone.
+// They are written by application code and consumed by Prometheus alert rules.
+// All operations are non-blocking atomic gauge/counter increments.
+// ---------------------------------------------------------------------------
+
+pub mod alerting {
+    use super::*;
+
+    /// Unix timestamp (seconds) of the last successful exchange-rate update
+    /// per currency pair.  Alert rule computes staleness as
+    /// `time() - aframp_exchange_rate_last_updated_timestamp_seconds`.
+    static EXCHANGE_RATE_LAST_UPDATED: OnceLock<GaugeVec> = OnceLock::new();
+
+    /// Unix timestamp (seconds) of the last completed worker cycle per worker.
+    /// Alert rule computes missed-cycle age as
+    /// `time() - aframp_worker_last_cycle_timestamp_seconds`.
+    static WORKER_LAST_CYCLE_TIMESTAMP: OnceLock<GaugeVec> = OnceLock::new();
+
+    /// Number of transactions currently stuck in a pending state beyond the
+    /// configured processing timeout, labelled by `tx_type`.
+    static PENDING_TRANSACTIONS_STALE: OnceLock<GaugeVec> = OnceLock::new();
+
+    /// Total HTTP 429 responses (rate-limit breaches) per endpoint.
+    static RATE_LIMIT_BREACHES_TOTAL: OnceLock<CounterVec> = OnceLock::new();
+
+    pub fn exchange_rate_last_updated() -> &'static GaugeVec {
+        EXCHANGE_RATE_LAST_UPDATED
+            .get()
+            .expect("alerting metrics not initialised")
+    }
+
+    pub fn worker_last_cycle_timestamp() -> &'static GaugeVec {
+        WORKER_LAST_CYCLE_TIMESTAMP
+            .get()
+            .expect("alerting metrics not initialised")
+    }
+
+    pub fn pending_transactions_stale() -> &'static GaugeVec {
+        PENDING_TRANSACTIONS_STALE
+            .get()
+            .expect("alerting metrics not initialised")
+    }
+
+    pub fn rate_limit_breaches_total() -> &'static CounterVec {
+        RATE_LIMIT_BREACHES_TOTAL
+            .get()
+            .expect("alerting metrics not initialised")
+    }
+
+    pub(super) fn register(r: &Registry) {
+        EXCHANGE_RATE_LAST_UPDATED
+            .set(
+                register_gauge_vec_with_registry!(
+                    "aframp_exchange_rate_last_updated_timestamp_seconds",
+                    "Unix timestamp of the last successful exchange rate update per currency pair",
+                    &["currency_pair"],
+                    r
+                )
+                .unwrap(),
+            )
+            .ok();
+
+        WORKER_LAST_CYCLE_TIMESTAMP
+            .set(
+                register_gauge_vec_with_registry!(
+                    "aframp_worker_last_cycle_timestamp_seconds",
+                    "Unix timestamp of the last completed worker cycle",
+                    &["worker"],
+                    r
+                )
+                .unwrap(),
+            )
+            .ok();
+
+        PENDING_TRANSACTIONS_STALE
+            .set(
+                register_gauge_vec_with_registry!(
+                    "aframp_pending_transactions_stale_total",
+                    "Pending transactions that have exceeded the processing timeout",
+                    &["tx_type"],
+                    r
+                )
+                .unwrap(),
+            )
+            .ok();
+
+        RATE_LIMIT_BREACHES_TOTAL
+            .set(
+                register_counter_vec_with_registry!(
+                    "aframp_rate_limit_breaches_total",
+                    "Total rate-limit breaches (HTTP 429) by endpoint",
+                    &["endpoint"],
+                    r
+                )
+                .unwrap(),
+            )
+            .ok();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Register all metrics
 // ---------------------------------------------------------------------------
 
@@ -731,6 +834,7 @@ fn register_all(r: &Registry) {
     database::register(r);
     security::register(r);
     ip_detection::register(r);
+    alerting::register(r);
     crate::ddos::metrics::register(r);
 }
 

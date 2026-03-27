@@ -283,6 +283,15 @@ impl ExchangeRateService {
             let _ = <RedisCache as Cache<RateData>>::delete(cache, &cache_key.to_string()).await;
         }
 
+        // Stamp freshness gauge for exchange-rate staleness alert rule
+        #[cfg(feature = "cache")]
+        {
+            let pair = format!("{}/{}", from_currency, to_currency);
+            crate::metrics::alerting::exchange_rate_last_updated()
+                .with_label_values(&[&pair])
+                .set(chrono::Utc::now().timestamp() as f64);
+        }
+
         debug!(
             "Updated rate: {} -> {} = {} (source: {})",
             from_currency, to_currency, rate, source

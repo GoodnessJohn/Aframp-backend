@@ -1,0 +1,487 @@
+groups:
+
+  # ===========================================================================
+  # Application errors — panics and unhandled error spikes
+  # ===========================================================================
+  - name: aframp.application
+    interval: 30s
+    rules:
+      - alert: HighUnhandledErrorRate
+        expr: |
+          sum(rate(aframp_worker_errors_total[5m])) > 0.5
+        for: 3m
+        labels:
+          severity: critical
+          team: oncall
+        annotations:
+          summary: "High unhandled application error rate ({{ $value | humanize }}/s)"
+          description: >
+            Application-wide worker error rate has exceeded 0.5/s over 5 minutes.
+            Current rate: {{ $value | humanize }}/s. Check logs for panics or
+            unhandled exceptions.
+          runbook: "https://runbooks.aframp.io/unhandled-errors"
+
+      - alert: ElevatedUnhandledErrorRate
+        expr: |
+          sum(rate(aframp_worker_errors_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          team: engineering
+        annotations:
+          summary: "Elevated application error rate ({{ $value | humanize }}/s)"
+          description: >
+            Application-wide worker error rate has exceeded 0.1/s over 5 minutes.
+            Current rate: {{ $value | humanize }}/s.
+          runbook: "https://runbooks.aframp.io/unhandled-errors"
+
+  # ===========================================================================
+  # HTTP — 5xx error rates per endpoint
+  # ===========================================================================
+  - name: aframp.http
+    interval: 30s
+    rules:
+      - alert: HighHttp5xxErrorRate
+        expr: |
+          (
+            sum by (route) (rate(aframp_http_requests_total{status_code=~"5.."}[5m]))
+            /
+            sum by (route) (rate(aframp_http_requests_total[5m]))
+          ) > 0.05
+        for: 2m
+        labels:
+          severity: critical
+          team: oncall
+        annotations:
+          summary: "High 5xx error rate on {{ $labels.route }} ({{ $value | humanizePercentage }})"
+          description: >
+            Endpoint {{ $labels.route }} is returning 5xx errors at
+            {{ $value | humanizePercentage }} over the last 5 minutes.
+            Threshold: 5%. Investigate application logs immediately.
+          runbook: "https://runbooks.aframp.io/http-5xx"
+
+      - alert: ElevatedHttp5xxErrorRate
+        expr: |
+          (
+            sum by (route) (rate(aframp_http_requests_total{status_code=~"5.."}[5m]))
+            /
+            sum by (route) (rate(aframp_http_requests_total[5m]))
+          ) > 0.02
+        for: 5m
+        labels:
+          severity: warning
+          team: engineering
+        annotations:
+          summary: "Elevated 5xx error rate on {{ $labels.route }} ({{ $value | humanizePercentage }})"
+          description: >
+            Endpoint {{ $labels.route }} 5xx rate is {{ $value | humanizePercentage }}.
+            Warning threshold: 2%.
+          runbook: "https://runbooks.aframp.io/http-5xx"
+
+  # ===========================================================================
+  # Database — connection pool exhaustion and query failures
+  # ===========================================================================
+  - name: aframp.database
+    interval: 30s
+    rules:
+      - alert: DatabaseConnectionPoolExhaustion
+        expr: |
+          aframp_db_connections_active{pool="primary"} > 18
+        for: 3m
+        labels:
+          severity: critical
+          team: oncall
+        annotations:
+          summary: "Database connection pool near exhaustion ({{ $value }} active)"
+          description: >
+            Active DB connections ({{ $value }}) are approaching the pool maximum of 20.
+            New requests will queue or fail. Scale the pool or reduce connection hold time.
+          runbook: "https://runbooks.aframp.io/db-pool-exhaustion"
+
+      - alert: DatabaseConnectionErrors
+        expr: |
+          sum(rate(aframp_db_errors_total{error_type="connection_error"}[5m])) > 0.1
+        for: 1m
+        labels:
+          severity: critical
+          team: oncall
+        annotations:
+          summary: "Database connection errors ({{ $value | humanize }}/s)"
+          description: >
+            Database connection errors at {{ $value | humanize }}/s.
+            The application may be unable to reach the database.
+          runbook: "https://runbooks.aframp.io/db-connection-errors"
+
+      - alert: DatabaseQueryFailureSpike
+        expr: |
+          sum(rate(aframp_db_errors_total{error_type="query_error"}[5m])) > 0.5
+        for: 2m
+        labels:
+          severity: warning
+          team: engineering
+        annotations:
+          summary: "Database query failure spike ({{ $value | humanize }}/s)"
+          description: >
+            Database query errors at {{ $value | humanize }}/s over 5 minutes.
+            Check for schema mismatches, missing indexes, or lock contention.
+          runbook: "https://runbooks.aframp.io/db-query-failures"
+
+  # ===========================================================================
+  # Redis — connectivity and cache error spikes
+  # ===========================================================================
+  - name: aframp.redis
+    interval: 30s
+    rules:
+      - alert: RedisHighLatency
+        expr: |
+          histogram_quantile(0.99,
+            sum(rate(aframp_cache_operation_duration_seconds_bucket[5m])) by (le, operation)
+          ) > 0.1
+        for: 3m
+        labels:
+          severity: warning
+          team: engineering
+        annotations:
+          summary: "Redis p99 latency high for {{ $labels.operation }} ({{ $value | humanizeDuration }})"
+          description: >
+            Redis {{ $labels.operation }} p99 latency has exceeded 100ms.
+            Current p99: {{ $value | humanizeDuration }}.
+            Check Redis memory, network, and connection pool health.
+          runbook: "https://runbooks.aframp.io/redis-latency"
+
+      - alert: HighCacheMissRate
+        expr: |
+          (
+            sum(rate(aframp_cache_misses_total[5m]))
+            /
+            (sum(rate(aframp_cache_hits_total[5m])) + sum(rate(aframp_cache_misses_total[5m])))
+          ) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          team: engineering
+        annotations:
+          summary: "High Redis cache miss rate ({{ $value | humanizePercentage }})"
+          description: >
+            Cache miss rate is {{ $value | humanizePercentage }} over 5 minutes.
+            This may indicate Redis unavailability or cache invalidation issues.
+          runbook: "https://runbooks.aframp.io/cache-miss-rate"
+
+  # ===========================================================================
+  # Transactions — cNGN failure rates by type, stale pending, refunds, settlement
+  # ===========================================================================
+  - name: aframp.transactions
+    interval: 30s
+    rules:
+      - alert: HighCngnTransactionFailureRate
+        expr: |
+          (
+            sum by (tx_type) (rate(aframp_cngn_transactions_total{status="failed"}[10m]))
+            /
+            sum by (tx_type) (rate(aframp_cngn_transactions_total[10m]))
+          ) > 0.1
+        for: 5m
+        labels:
+          severity: critical
+          team: oncall
+        annotations:
+          summary: "High {{ $labels.tx_type }} failure rate ({{ $value | humanizePercentage }})"
+          description: >
+            cNGN {{ $labels.tx_type }} failure rate is {{ $value | humanizePercentage }}
+            over 10 minutes. Threshold: 10%. Investigate payment provider and Stellar health.
+          runbook: "https://runbooks.aframp.io/transaction-failure-rate"
+
+      - alert: ElevatedCngnTransactionFailureRate
+        expr: |
+          (
+            sum by (tx_type) (rate(aframp_cngn_transactions_total{status="failed"}[10m]))
+            /
+            sum by (tx_type) (rate(aframp_cngn_transactions_total[10m]))
+          ) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+          team: engineering
+        annotations:
+          summary: "Elevated {{ $labels.tx_type }} failure rate ({{ $value | humanizePercentage }})"
+          description: >
+            cNGN {{ $labels.tx_type }} failure rate is {{ $value | humanizePercentage }}.
+            Warning threshold: 5%.
+          runbook: "https://runbooks.aframp.io/transaction-failure-rate"
+
+      - alert: StalePendingTransactions
+        expr: |
+          sum(aframp_pending_transactions_stale_total) > 5
+        for: 5m
+        labels:
+          severity: critical
+          team: oncall
+        annotations:
+          summary: "Stale pending transactions ({{ $value }} stuck)"
+          description: >
+            {{ $value }} transactions have exceeded the processing timeout and remain
+            in a pending state. Worker processing may be stalled or an external
+            service is unavailable.
+          runbook: "https://runbooks.aframp.io/stale-pending-transactions"
+
+      - alert: PendingTransactionBacklog
+        expr: |
+          sum(aframp_pending_transactions_stale_total) > 0
+        for: 10m
+        labels:
+          severity: warning
+          team: engineering
+        annotations:
+          summary: "Pending transaction backlog ({{ $value }} stale)"
+          description: >
+            {{ $value }} transactions have exceeded their expected processing time.
+            Monitor for escalation.
+          runbook: "https://runbooks.aframp.io/stale-pending-transactions"
+
+      - alert: TransactionRefundInitiated
+        expr: |
+          sum by (tx_type) (rate(aframp_cngn_transactions_total{status="refunded"}[15m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          team: engineering
+        annotations:
+          summary: "Refund spike for {{ $labels.tx_type }} ({{ $value | humanize }}/s)"
+          description: >
+            Refund rate for {{ $labels.tx_type }} is {{ $value | humanize }}/s over 15 minutes.
+            Investigate payment provider failures and user-facing errors.
+          runbook: "https://runbooks.aframp.io/transaction-refunds"
+
+      - alert: SettlementBatchFailure
+        expr: |
+          sum(rate(aframp_worker_errors_total{worker=~".*batch.*|.*settlement.*"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+          team: oncall
+        annotations:
+          summary: "Settlement batch worker errors detected"
+          description: >
+            Settlement batch worker is reporting errors at {{ $value | humanize }}/s.
+            Failed settlements may result in unprocessed payouts.
+          runbook: "https://runbooks.aframp.io/settlement-batch-failure"
+
+  # ===========================================================================
+  # Rate limiting — per-IP/wallet breaches and abuse spikes
+  # ===========================================================================
+  - name: aframp.rate_limiting
+    interval: 30s
+    rules:
+      - alert: RateLimitBreachSpike
+        expr: |
+          sum(rate(aframp_rate_limit_breaches_total[5m])) > 10
+        for: 3m
+        labels:
+          severity: warning
+          team: engineering
+        annotations:
+          summary: "Rate limit breach spike ({{ $value | humanize }}/s)"
+          description: >
+            Rate limit breaches are occurring at {{ $value | humanize }}/s over 5 minutes.
+            This may indicate a DDoS attempt, misconfigured client, or abuse.
+          runbook: "https://runbooks.aframp.io/rate-limit-breaches"
+
+      - alert: SustainedRateLimitBreaches
+        expr: |
+          sum(rate(aframp_rate_limit_breaches_total[15m])) > 5
+        for: 10m
+        labels:
+          severity: critical
+          team: oncall
+        annotations:
+          summary: "Sustained rate limit breaches ({{ $value | humanize }}/s)"
+          description: >
+            Rate limit breaches sustained at {{ $value | humanize }}/s for 10+ minutes.
+            Investigate for coordinated abuse or DDoS activity.
+          runbook: "https://runbooks.aframp.io/rate-limit-breaches"
+
+  # ===========================================================================
+  # Background workers — missed runs and excessive execution duration
+  # ===========================================================================
+  - name: aframp.workers
+    interval: 30s
+    rules:
+      - alert: WorkerMissedCycles
+        expr: |
+          (time() - aframp_worker_last_cycle_timestamp_seconds) > 120
+        for: 2m
+        labels:
+          severity: critical
+          team: oncall
+        annotations:
+          summary: "Worker {{ $labels.worker }} missed cycles ({{ $value | humanizeDuration }} since last)"
+          description: >
+            Worker {{ $labels.worker }} has not completed a cycle in {{ $value | humanizeDuration }}.
+            Expected interval is ~30s. The worker may be stuck, crashed, or deadlocked.
+          runbook: "https://runbooks.aframp.io/worker-missed-cycles"
+
+      - alert: WorkerSlowCycle
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le, worker) (rate(aframp_worker_cycle_duration_seconds_bucket[10m]))
+          ) > 30
+        for: 5m
+        labels:
+          severity: warning
+          team: engineering
+        annotations:
+          summary: "Worker {{ $labels.worker }} slow p95 cycle ({{ $value | humanizeDuration }})"
+          description: >
+            Worker {{ $labels.worker }} p95 cycle duration is {{ $value | humanizeDuration }}.
+            Threshold: 30s. Check for slow DB queries or external service latency.
+          runbook: "https://runbooks.aframp.io/worker-slow-cycle"
+
+      - alert: WorkerCriticalErrorRate
+        expr: |
+          sum by (worker) (rate(aframp_worker_errors_total[5m])) > 1.0
+        for: 2m
+        labels:
+          severity: critical
+          team: oncall
+        annotations:
+          summary: "Worker {{ $labels.worker }} critical error rate ({{ $value | humanize }}/s)"
+          description: >
+            Worker {{ $labels.worker }} error rate is {{ $value | humanize }}/s.
+            Immediate investigation required.
+          runbook: "https://runbooks.aframp.io/worker-errors"
+
+      - alert: WorkerErrorSpike
+        expr: |
+          sum by (worker) (rate(aframp_worker_errors_total[5m])) > 0.1
+        for: 3m
+        labels:
+          severity: warning
+          team: engineering
+        annotations:
+          summary: "Worker {{ $labels.worker }} error spike ({{ $value | humanize }}/s)"
+          description: >
+            Worker {{ $labels.worker }} error rate is {{ $value | humanize }}/s.
+          runbook: "https://runbooks.aframp.io/worker-errors"
+
+  # ===========================================================================
+  # Exchange rates — staleness beyond configured threshold
+  # ===========================================================================
+  - name: aframp.exchange_rates
+    interval: 30s
+    rules:
+      - alert: ExchangeRateStale
+        expr: |
+          (time() - aframp_exchange_rate_last_updated_timestamp_seconds) > 300
+        for: 2m
+        labels:
+          severity: critical
+          team: oncall
+        annotations:
+          summary: "Exchange rate stale for {{ $labels.currency_pair }} ({{ $value | humanizeDuration }} old)"
+          description: >
+            Exchange rate for {{ $labels.currency_pair }} has not been updated in
+            {{ $value | humanizeDuration }}. Stale rates cause incorrect pricing.
+            Threshold: 300s.
+          runbook: "https://runbooks.aframp.io/exchange-rate-staleness"
+
+      - alert: ExchangeRateApproachingStaleness
+        expr: |
+          (time() - aframp_exchange_rate_last_updated_timestamp_seconds) > 180
+        for: 2m
+        labels:
+          severity: warning
+          team: engineering
+        annotations:
+          summary: "Exchange rate approaching staleness for {{ $labels.currency_pair }}"
+          description: >
+            Exchange rate for {{ $labels.currency_pair }} is {{ $value | humanizeDuration }} old.
+            Warning threshold: 180s. Critical threshold: 300s.
+          runbook: "https://runbooks.aframp.io/exchange-rate-staleness"
+
+  # ===========================================================================
+  # Stellar — submission failure rates and Horizon unavailability
+  # ===========================================================================
+  - name: aframp.stellar
+    interval: 30s
+    rules:
+      - alert: StellarSubmissionFailureSpike
+        expr: |
+          (
+            sum(rate(aframp_stellar_tx_submissions_total{status="failed"}[10m]))
+            /
+            sum(rate(aframp_stellar_tx_submissions_total[10m]))
+          ) > 0.1
+        for: 5m
+        labels:
+          severity: critical
+          team: oncall
+        annotations:
+          summary: "Stellar submission failure rate high ({{ $value | humanizePercentage }})"
+          description: >
+            Stellar transaction submission failure rate is {{ $value | humanizePercentage }}
+            over 10 minutes. Threshold: 10%. Check Horizon API connectivity.
+          runbook: "https://runbooks.aframp.io/stellar-submission-failures"
+
+      - alert: ElevatedStellarSubmissionFailures
+        expr: |
+          (
+            sum(rate(aframp_stellar_tx_submissions_total{status="failed"}[10m]))
+            /
+            sum(rate(aframp_stellar_tx_submissions_total[10m]))
+          ) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+          team: engineering
+        annotations:
+          summary: "Elevated Stellar submission failures ({{ $value | humanizePercentage }})"
+          description: >
+            Stellar submission failure rate is {{ $value | humanizePercentage }}.
+            Warning threshold: 5%.
+          runbook: "https://runbooks.aframp.io/stellar-submission-failures"
+
+      - alert: StellarHorizonUnavailable
+        expr: |
+          sum(rate(aframp_stellar_tx_submissions_total{status="success"}[10m])) == 0
+          and
+          sum(rate(aframp_stellar_tx_submissions_total[10m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+          team: oncall
+        annotations:
+          summary: "Stellar Horizon API unavailable — zero successful submissions"
+          description: >
+            No successful Stellar transactions in 10 minutes while submissions are
+            being attempted. Horizon API may be down or unreachable.
+          runbook: "https://runbooks.aframp.io/stellar-horizon-unavailability"
+
+      - alert: StellarHorizonHighLatency
+        expr: |
+          histogram_quantile(0.99,
+            sum(rate(aframp_stellar_tx_submission_duration_seconds_bucket[5m])) by (le)
+          ) > 20
+        for: 3m
+        labels:
+          severity: critical
+          team: oncall
+        annotations:
+          summary: "Stellar Horizon p99 latency high ({{ $value | humanizeDuration }})"
+          description: >
+            Stellar Horizon API p99 response time is {{ $value | humanizeDuration }}.
+            Threshold: 20s. Horizon may be degraded.
+          runbook: "https://runbooks.aframp.io/stellar-horizon-unavailability"
+
+      - alert: StellarSustainedErrors
+        expr: |
+          sum(rate(aframp_stellar_tx_submissions_total{status="failed"}[30m])) > 0.05
+        for: 15m
+        labels:
+          severity: warning
+          team: engineering
+        annotations:
+          summary: "Stellar sustained submission errors ({{ $value | humanize }}/s)"
+          description: >
+            Stellar submission errors have been sustained at {{ $value | humanize }}/s
+            for 15+ minutes. Investigate Horizon connectivity and network status.
+          runbook: "https://runbooks.aframp.io/stellar-submission-failures"
